@@ -13,11 +13,11 @@ Estado:  ~/.local/state/antigravity-orb/state.json
 """
 
 import os, sys, re, json, time, pty, select, socket, struct, fcntl, termios
-import signal, subprocess, threading, glob, random
+import signal, subprocess, threading, glob, random, shutil
 
 HOME = os.path.expanduser("~")
 ORB_DIR = os.path.dirname(os.path.abspath(__file__))
-AGY = os.environ.get("ORB_AGY") or os.path.join(HOME, ".local/bin/agy")
+AGY = os.environ.get("ORB_AGY") or shutil.which("agy") or os.path.join(HOME, ".local/bin/agy")
 ORB_MODEL = os.environ.get("ORB_MODEL") or "gemini-3.8-flash-low"
 ORB_EFFORT = os.environ.get("ORB_EFFORT") or "low"
 CLI_DIR = os.path.join(HOME, ".gemini/antigravity-cli")

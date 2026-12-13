@@ -1,9 +1,10 @@
-# Desktop Apps
+# Desktop Apps & AI CLI Tools
 pear-desktop-bin
 zapfast-bin
 wps-office
 localsend-bin
 antigravity
+rtk-bin
 
 # Windows & WPS Fonts
 ttf-ms-fonts

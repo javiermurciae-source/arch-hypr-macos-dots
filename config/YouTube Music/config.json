@@ -59,6 +59,16 @@
 			"blocker": "In player",
 			"additionalBlockLists": [],
 			"disableDefaultLists": false
+		},
+		"amuse": {
+			"enabled": true
+		},
+		"api-server": {
+			"enabled": true,
+			"hostname": "127.0.0.1",
+			"port": 26538,
+			"authStrategy": "NONE",
+			"useHttps": false
 		}
 	},
 	"__internal__": {

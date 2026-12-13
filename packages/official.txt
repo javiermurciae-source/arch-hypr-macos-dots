@@ -36,6 +36,7 @@ slurp
 swappy
 gpu-screen-recorder
 imagemagick
+ffmpeg
 mpv
 mpv-mpris
 playerctl
@@ -59,18 +60,23 @@ starship
 eza
 fd
 fzf
+ripgrep
 jq
+gawk
+curl
 fastfetch
 yazi
 git
 github-cli
 opencode
 base-devel
+python
+python-pillow
 unzip
 7zip
 wget
 zbar
-python-pillow
+zenity
 zram-generator
 
 # Terminal Fun & ASCII Toys

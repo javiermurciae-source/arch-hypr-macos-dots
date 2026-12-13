@@ -154,7 +154,14 @@ deploy_dotfiles() {
         return
     fi
 
-    mkdir -p "$HOME/.config" "$HOME/Pictures/Wallpapers" "$HOME/.local/share/TelegramDesktop"
+    mkdir -p "$HOME/.config" "$HOME/.local/bin" \
+             "$HOME/.local/state/antigravity-orb" \
+             "$HOME/.local/share/quickshell/island" \
+             "$HOME/.local/share/TelegramDesktop" \
+             "$HOME/Pictures/Wallpapers" \
+             "$HOME/Imágenes" "$HOME/Vídeos/Grabaciones" \
+             "$HOME/Descargas" "$HOME/Documentos" \
+             "$HOME/Música" "$HOME/Proyectos"
 
     # Backup de carpetas existentes antes de sobrescribir
     local backed_up=false
@@ -236,9 +243,18 @@ PYEOF
         chmod +x "$HOME/antigravity-orb/orbd.py" "$HOME/antigravity-orb/orbctl" \
             "$HOME/antigravity-orb/run.sh" "$HOME/antigravity-orb/toggle.sh" \
             "$HOME/antigravity-orb/tools/orb-agent" "$HOME/antigravity-orb/tools/power.sh" 2>/dev/null || true
+        ln -sfn "$HOME/antigravity-orb/orbctl" "$HOME/.local/bin/orbctl"
+        ln -sfn "$HOME/antigravity-orb/tools/orb-agent" "$HOME/.local/bin/orb-agent"
         mkdir -p "$HOME/.config/systemd/user"
         cp -a "$HOME/antigravity-orb/antigravity-orb.service" "$HOME/.config/systemd/user/antigravity-orb.service"
-        info "Antigravity Orb desplegado en $HOME/antigravity-orb (atajo Super + V)"
+        # Asegurar ~/.local/bin en PATH para bash y fish
+        if [ -f "$HOME/.bashrc" ] && ! grep -q '\.local/bin' "$HOME/.bashrc" 2>/dev/null; then
+            echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.bashrc"
+        fi
+        if [ -f "$HOME/.config/fish/config.fish" ] && ! grep -q '\.local/bin' "$HOME/.config/fish/config.fish" 2>/dev/null; then
+            echo 'fish_add_path -g "$HOME/.local/bin"' >> "$HOME/.config/fish/config.fish"
+        fi
+        info "Antigravity Orb desplegado en $HOME/antigravity-orb (atajo Super + V, CLI: orbctl / orb-agent)"
     fi
 
     # Tema Obsidian Glass de Telegram + Wallpaper por defecto
@@ -290,17 +306,47 @@ configure_system() {
     sudo systemctl daemon-reload
     sudo systemctl enable sddm NetworkManager bluetooth upower 2>/dev/null || true
     sudo systemctl disable NetworkManager-wait-online.service 2>/dev/null || true
+    systemctl --user daemon-reload 2>/dev/null || true
     systemctl --user enable --now pipewire pipewire-pulse wireplumber 2>/dev/null || true
 }
 
+# ------------------------------------------------------------------------------
+# 5. Verificación final (entorno + Antigravity Orb)
+# ------------------------------------------------------------------------------
+verify_install() {
+    log "Verificación post-instalación:"
+    local bin
+    for bin in hyprland quickshell pipewire playerctl mpv kitty rtk; do
+        if command -v "$bin" >/dev/null 2>&1 || [ -x "$HOME/.local/bin/$bin" ]; then
+            info "✓ $bin"
+        else
+            warn "Falta $bin (se instala al ejecutar sin --skip-pkgs/--skip-aur)"
+        fi
+    done
+
+    if [ -x "$HOME/antigravity-orb/toggle.sh" ] && [ -x "$HOME/antigravity-orb/orbd.py" ]; then
+        info "✓ Antigravity Orb lista en $HOME/antigravity-orb (Super + V)"
+    else
+        warn "Antigravity Orb aún no desplegada (modo --dry-run o faltan archivos)"
+    fi
+
+    if command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ]; then
+        info "✓ Antigravity CLI (agy) detectado"
+    else
+        warn "Falta Antigravity CLI (agy) en ~/.local/bin/agy — instálalo desde https://antigravity.google/docs/cli/reference.md y ejecuta 'agy' una vez para iniciar sesión antes de usar Super + V."
+    fi
+}
+
 main() {
-    log "Iniciando autoinstall de Arch + Hyprland + Quickshell macOS Minimal"
+    log "Iniciando autoinstall de Arch + Hyprland + Quickshell macOS Minimal + Antigravity Orb"
     setup_cachyos_repos
     install_packages
     deploy_dotfiles
     configure_system
+    verify_install
     log "¡Instalación completada!"
     info "Reinicia para activar SDDM Wayland (MacSDDM), ZRAM y la sesión Hyprland."
+    info "Atajo de la Orb: Super + V (toggle bajo demanda) · Servicio opcional: systemctl --user enable --now antigravity-orb.service"
     info "En ZapFast selecciona el tema 'Obsidian Glass' y en Telegram abre ~/.local/share/TelegramDesktop/Obsidian-Glass.tdesktop-theme."
 }
 
