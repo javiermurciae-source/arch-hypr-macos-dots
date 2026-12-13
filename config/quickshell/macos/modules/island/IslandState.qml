@@ -10,14 +10,102 @@ Item {
     id: state
 
     // ── Navigation & expansion ────────────────────────────────────
-    // Pages: 0=Music, 1=Pomodoro, 2=Water, 3=Todo, 4=Shelf&Clipboard
+    // Pages: 0=Music, 1=Pomodoro, 2=Todo, 3=Shelf&Clipboard
     property int currentPage: 0
-    readonly property int pageCount: 5
+    readonly property int pageCount: 4
     property bool expanded: false
     property bool lyricsOpen: false
     property bool addingTodo: false
     property bool waterSettingsOpen: false
-    property string statusRingMode: "battery" // "battery" | "water"
+    property string statusRingMode: "battery" // battery only (hydration removed)
+
+    // ── AI Assistant Bridge (antigravity-orb Unix socket, on-demand) ──
+    readonly property string aiSockPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/antigravity-orb.sock"
+    property bool aiConnected: false
+    property string aiState: "idle"
+    property bool aiSession: false
+    property bool aiSpeaking: false
+    property bool aiUserSpeaking: false
+    property real aiLevel: 0.0
+    property string aiNote: ""
+    property var aiMedia: null
+    property var aiTimers: []
+    readonly property bool aiActive: aiConnected
+
+    function aiSend(obj) {
+        if (aiSock.connected)
+            aiSock.write(JSON.stringify(obj) + "\n");
+    }
+
+    function aiConnect() {
+        aiSock.connected = false;
+        aiSock.connected = true;
+    }
+
+    function aiDisconnect() {
+        aiSock.connected = false;
+        state.aiConnected = false;
+        state.aiState = "idle";
+        state.aiSession = false;
+        state.aiSpeaking = false;
+        state.aiUserSpeaking = false;
+        state.aiLevel = 0.0;
+        state.aiNote = "";
+        state.aiMedia = null;
+    }
+
+    function aiToggle() { aiSend({ cmd: "toggle" }); }
+    function aiStop() { aiSend({ cmd: "stop" }); }
+    function aiHideMedia() {
+        state.aiMedia = null;
+        aiSend({ cmd: "hide_image" });
+    }
+    function aiOpenMedia() { aiSend({ cmd: "open_media" }); }
+    function aiOpenItem(path, asFloat) { aiSend({ cmd: "open_item", path: path, float: !!asFloat }); }
+
+    function _applyAiMsg(msg) {
+        if (!msg || !msg.t) return;
+        if (msg.t === "state") {
+            state.aiConnected = true;
+            state.aiState = msg.state || "idle";
+            state.aiSession = !!msg.session;
+            state.aiSpeaking = !!msg.speaking;
+            state.aiUserSpeaking = !!msg.user;
+            state.aiNote = msg.note || "";
+            if (typeof msg.level === "number") state.aiLevel = msg.level;
+            if (msg.media !== undefined) state.aiMedia = msg.media;
+            if (msg.timers !== undefined) state.aiTimers = msg.timers || [];
+        } else if (msg.t === "level") {
+            state.aiLevel = msg.v;
+        } else if (msg.t === "media") {
+            state.aiMedia = msg.media || null;
+        } else if (msg.t === "timers") {
+            state.aiTimers = msg.timers || [];
+        }
+    }
+
+    Socket {
+        id: aiSock
+        path: state.aiSockPath
+        connected: false
+        parser: SplitParser {
+            onRead: data => {
+                try { state._applyAiMsg(JSON.parse(data)); } catch (e) {}
+            }
+        }
+        onConnectionStateChanged: {
+            if (!connected) {
+                state.aiConnected = false;
+                state.aiState = "idle";
+                state.aiSession = false;
+                state.aiSpeaking = false;
+                state.aiUserSpeaking = false;
+                state.aiLevel = 0.0;
+                state.aiNote = "";
+                state.aiMedia = null;
+            }
+        }
+    }
 
     // ── Active HUD toast ──────────────────────────────────────────
     // hudType: "" | "battery" | "volume" | "brightness" | "water" | "player" | "clipboard"
@@ -698,29 +786,12 @@ Item {
     Timer {
         id: waterReminderTimer
         interval: Math.max(5, state.waterIntervalMin) * 60000
-        running: state.waterReminderOn
+        running: false
         repeat: true
-        onTriggered: {
-            state.updateNextWaterTime();
-            state.showHud(
-                "water",
-                "Hydration Check",
-                state.waterLitersText + " / " + state.waterGoalLitersText + " L today",
-                Math.round(state.waterProgress * 100) + "%",
-                state.waterProgress,
-                "#3b82f6",
-                5000,
-                true
-            );
-        }
     }
 
     // ── TodoList ──────────────────────────────────────────────────
-    property var todos: [
-        { id: 1, text: "Finish desktop rice polish", done: true },
-        { id: 2, text: "Test synced lyrics in Nusa notch", done: false },
-        { id: 3, text: "Drink water & stretch", done: false }
-    ]
+    property var todos: []
 
     readonly property int todosDoneCount: {
         let c = 0;
@@ -729,16 +800,18 @@ Item {
     }
 
     function toggleTodo(id) {
-        const arr = state.todos.map(t => t.id === id ? { id: t.id, text: t.text, done: !t.done } : t);
+        const arr = state.todos.map(t => t.id === id ? Object.assign({}, t, { done: !t.done }) : t);
         state.todos = arr;
         saveState();
     }
 
-    function addTodo(text) {
+    function addTodo(text, due) {
         const clean = (text || "").trim();
         if (!clean) return;
         const arr = state.todos.slice();
-        arr.push({ id: Date.now(), text: clean, done: false });
+        const item = { id: Date.now(), text: clean, done: false };
+        if (due && String(due).trim().length > 0) item.due = String(due).trim();
+        arr.push(item);
         state.todos = arr;
         saveState();
     }
@@ -866,7 +939,7 @@ Item {
 
     Timer {
         interval: 2500
-        running: state.expanded && state.currentPage === 4
+        running: state.expanded && state.currentPage === 3
         repeat: true
         triggeredOnStart: true
         onTriggered: state.refreshClipboard()

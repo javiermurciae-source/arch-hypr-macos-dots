@@ -43,6 +43,24 @@ PanelWindow {
         function testBluetooth(): void { islandState.demoBluetoothAnimation() }
         function setExpanded(open: bool): void { islandState.expanded = open }
         function setLyrics(open: bool): void { islandState.lyricsOpen = open }
+        function reloadState(): void { islandState.loadState() }
+        function aiConnect(): void { islandState.aiConnect() }
+        function aiDisconnect(): void { islandState.aiDisconnect() }
+        function aiStateJson(): string {
+            return JSON.stringify({
+                connected: islandState.aiConnected,
+                state: islandState.aiState,
+                session: islandState.aiSession,
+                level: islandState.aiLevel,
+                hasMedia: !!islandState.aiMedia
+            });
+        }
+    }
+
+    AiCardWindow {
+        id: aiCardWin
+        ctrl: islandState
+        anchorY: Math.round(root.targetHeight + 14)
     }
 
     // ── Active visual mode ────────────────────────────────────────
@@ -50,6 +68,7 @@ PanelWindow {
         if (islandState.expanded) return "expanded";
         if (islandState.notifVisible && islandState.activeNotif) return "notif";
         if (islandState.hudType !== "") return "hud";
+        if (islandState.aiActive) return "aiCompact";
         if (islandState.gsrRecording) return "recCompact";
         if (islandState.pomoRunning) return "pomoCompact";
         if (islandState.anyPlaying) return "mediaCompact";
@@ -66,6 +85,7 @@ PanelWindow {
             if (islandState.hudType === "bluetooth_connecting" || islandState.hudType === "bluetooth") return 346;
             return 320;
         }
+        if (mode === "aiCompact") return 296;
         if (mode === "recCompact") return 224;
         if (mode === "pomoCompact") return 196;
         if (mode === "mediaCompact") return 254;
@@ -79,13 +99,14 @@ PanelWindow {
                 const extra = islandState.playingCount > 1 ? 28 : 0;
                 return Math.min(244, Math.max(168, 120 + rows * 34 + extra));
             }
-            return (islandState.currentPage === 3 && islandState.addingTodo) ? 182 : 168;
+            return (islandState.currentPage === 2 && islandState.addingTodo) ? 182 : 168;
         }
         if (mode === "notif") {
             if (islandState.replyingNotif) return 124;
             return (islandState.activeNotifActions.length > 0 || islandState.activeNotifCanReply) ? 114 : 84;
         }
         if (mode === "hud") return 62;
+        if (mode === "aiCompact") return 35;
         if (mode === "recCompact" || mode === "pomoCompact" || mode === "mediaCompact") return 31;
         return 27;
     }
@@ -94,6 +115,7 @@ PanelWindow {
         if (mode === "expanded") return 24;
         if (mode === "notif") return 22;
         if (mode === "hud") return 20;
+        if (mode === "aiCompact") return 14;
         return 10;
     }
 
@@ -101,20 +123,28 @@ PanelWindow {
         if (mode === "expanded") return 16;
         if (mode === "notif") return 14;
         if (mode === "hud") return 13;
+        if (mode === "aiCompact") return 10;
         return 8;
     }
 
     readonly property color contextualGlow: {
         if (mode === "hud") return Qt.rgba(islandState.hudAccent.r, islandState.hudAccent.g, islandState.hudAccent.b, 0.28);
+        if (mode === "aiCompact") {
+            if (islandState.aiState === "speaking") return Qt.rgba(0.20, 0.83, 0.60, 0.42);
+            if (islandState.aiState === "listening") return islandState.aiUserSpeaking ? Qt.rgba(0.13, 0.83, 0.93, 0.46) : Qt.rgba(0.30, 0.60, 1.0, 0.40);
+            if (islandState.aiState === "thinking") return Qt.rgba(0.65, 0.55, 0.98, 0.42);
+            if (islandState.aiState === "connecting") return Qt.rgba(0.96, 0.73, 0.26, 0.40);
+            if (islandState.aiState === "error") return Qt.rgba(0.97, 0.44, 0.44, 0.44);
+            return Qt.rgba(0.38, 0.65, 0.98, 0.24);
+        }
         if (mode === "expanded") {
             if (islandState.currentPage === 1) {
                 return islandState.pomoMode === "focus"
                     ? Qt.rgba(1.0, 0.23, 0.36, 0.20)
                     : Qt.rgba(0.19, 0.82, 0.35, 0.20);
             }
-            if (islandState.currentPage === 2) return Qt.rgba(0.18, 0.56, 1.0, 0.22);
-            if (islandState.currentPage === 3) return Qt.rgba(0.19, 0.82, 0.35, 0.16);
-            if (islandState.currentPage === 4) return Qt.rgba(0.28, 0.48, 0.95, 0.16);
+            if (islandState.currentPage === 2) return Qt.rgba(0.19, 0.82, 0.35, 0.16);
+            if (islandState.currentPage === 3) return Qt.rgba(0.28, 0.48, 0.95, 0.16);
         }
         if (mode === "recCompact") return Qt.rgba(1.0, 0.22, 0.22, 0.34);
         if (mode === "pomoCompact") return Qt.rgba(1.0, 0.23, 0.36, 0.28);
@@ -127,6 +157,7 @@ PanelWindow {
             if (islandState.hudType === "bluetooth") return 0.50;
             return 0.14;
         }
+        if (mode === "aiCompact") return 0.92;
         if (mode === "recCompact") return 0.85;
         if (mode === "pomoCompact") return 0.75;
         if (mode === "expanded" && islandState.currentPage > 0) return 0.85;
@@ -152,7 +183,7 @@ PanelWindow {
         id: hoverExpandTimer
         interval: 150
         onTriggered: {
-            if (notchHover.hovered && !islandState.expanded && !recStopMa.containsMouse && islandState.hudType !== "record_saved") {
+            if (notchHover.hovered && !islandState.expanded && !recStopMa.containsMouse && islandState.hudType !== "record_saved" && root.mode !== "aiCompact") {
                 if (islandState.notifVisible) islandState.notifPaused = true;
                 else islandState.expanded = true;
             }
@@ -248,6 +279,11 @@ PanelWindow {
             acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
             propagateComposedEvents: true
             onClicked: (m) => {
+                if (root.mode === "aiCompact") {
+                    if (m.button === Qt.RightButton) { islandState.aiStop(); return; }
+                    islandState.aiToggle();
+                    return;
+                }
                 if (m.button === Qt.RightButton) {
                     if (root.mode === "idle") {
                         mascotFace.cycleMood();
@@ -550,6 +586,157 @@ PanelWindow {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: islandState.stopRecording()
+                }
+            }
+        }
+
+        // ==========================================================
+        // 3c. AI LIVE VOICE MODE (ondas fluidas estilo nueva Siri)
+        // ==========================================================
+        RowLayout {
+            id: aiCompactRow
+            anchors.fill: parent
+            anchors.leftMargin: notchSurface.e + 12
+            anchors.rightMargin: notchSurface.e + 10
+            spacing: 8
+            z: 7
+            opacity: root.mode === "aiCompact" ? 1.0 : 0.0
+            visible: opacity > 0.01
+            enabled: root.mode === "aiCompact"
+            Behavior on opacity { NumberAnimation { duration: 180 } }
+
+            property real smoothLvl: 0.14
+            property real phase: 0.0
+
+            Timer {
+                interval: 30
+                repeat: true
+                running: root.mode === "aiCompact"
+                onTriggered: {
+                    var st = islandState.aiState;
+                    var tgt = 0.12;
+                    if (st === "speaking") tgt = 0.58 + 0.34 * Math.abs(Math.sin(aiCompactRow.phase * 1.7));
+                    else if (st === "listening") tgt = Math.max(0.22, Math.min(1.0, islandState.aiLevel * 1.55 + 0.18));
+                    else if (st === "thinking") tgt = 0.34 + 0.15 * Math.sin(aiCompactRow.phase * 2.1);
+                    else if (st === "connecting") tgt = 0.30;
+                    else if (st === "error") tgt = 0.18;
+                    aiCompactRow.smoothLvl += (tgt - aiCompactRow.smoothLvl) * 0.28;
+                    var spd = st === "speaking" ? 0.24 : (st === "listening" ? (0.14 + aiCompactRow.smoothLvl * 0.18) : 0.14);
+                    aiCompactRow.phase += spd;
+                    islandWaveCanvas.requestPaint();
+                }
+            }
+
+            Canvas {
+                id: islandWaveCanvas
+                Layout.preferredWidth: 118
+                Layout.preferredHeight: 24
+                Layout.alignment: Qt.AlignVCenter
+                onPaint: {
+                    var ctx = getContext("2d");
+                    var w = width, h = height, cy = h / 2;
+                    ctx.clearRect(0, 0, w, h);
+                    var amp = aiCompactRow.smoothLvl * (h * 0.44);
+                    var ph = aiCompactRow.phase;
+                    var st = islandState.aiState;
+                    var waves;
+                    if (st === "speaking") {
+                        waves = [
+                            { c: "rgba(52, 211, 153, 0.95)", f: 2.4, s: 1.2, sc: 1.0, lw: 2.0 },
+                            { c: "rgba(34, 211, 238, 0.78)", f: 3.2, s: -0.9, sc: 0.78, lw: 1.6 },
+                            { c: "rgba(167, 139, 250, 0.62)", f: 1.8, s: 0.7, sc: 0.60, lw: 1.3 }
+                        ];
+                    } else if (st === "listening") {
+                        waves = [
+                            { c: "rgba(34, 211, 238, 0.95)", f: 2.5, s: 1.1, sc: 1.0, lw: 2.0 },
+                            { c: "rgba(96, 165, 250, 0.80)", f: 3.3, s: -0.85, sc: 0.80, lw: 1.6 },
+                            { c: "rgba(244, 114, 182, 0.62)", f: 1.9, s: 0.65, sc: 0.62, lw: 1.3 }
+                        ];
+                    } else if (st === "thinking") {
+                        waves = [
+                            { c: "rgba(167, 139, 250, 0.95)", f: 2.6, s: 1.1, sc: 0.90, lw: 1.9 },
+                            { c: "rgba(244, 114, 182, 0.75)", f: 2.0, s: -0.8, sc: 0.70, lw: 1.5 }
+                        ];
+                    } else if (st === "connecting") {
+                        waves = [
+                            { c: "rgba(245, 185, 66, 0.95)", f: 2.3, s: 1.2, sc: 0.85, lw: 1.9 },
+                            { c: "rgba(251, 146, 60, 0.68)", f: 3.1, s: -0.9, sc: 0.60, lw: 1.4 }
+                        ];
+                    } else if (st === "error") {
+                        waves = [
+                            { c: "rgba(248, 113, 113, 0.95)", f: 2.0, s: 0.6, sc: 0.75, lw: 1.9 }
+                        ];
+                    } else {
+                        waves = [
+                            { c: "rgba(148, 163, 184, 0.65)", f: 2.0, s: 0.8, sc: 0.75, lw: 1.6 },
+                            { c: "rgba(56, 189, 248, 0.45)", f: 2.8, s: -0.6, sc: 0.55, lw: 1.3 }
+                        ];
+                    }
+                    for (var k = 0; k < waves.length; k++) {
+                        var wv = waves[k];
+                        ctx.beginPath();
+                        ctx.strokeStyle = wv.c;
+                        ctx.lineWidth = wv.lw;
+                        ctx.lineCap = "round";
+                        var steps = 40;
+                        for (var i = 0; i <= steps; i++) {
+                            var t = i / steps;
+                            var env = Math.sin(t * Math.PI);
+                            env = env * env;
+                            var y = cy + Math.sin(t * Math.PI * 2 * wv.f + ph * wv.s + k * 1.1) * amp * wv.sc * env;
+                            if (i === 0) ctx.moveTo(t * w, y);
+                            else ctx.lineTo(t * w, y);
+                        }
+                        ctx.stroke();
+                    }
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: {
+                    var st = islandState.aiState;
+                    if (st === "connecting") return islandState.aiNote !== "" ? islandState.aiNote : "conectando";
+                    if (st === "listening") return islandState.aiUserSpeaking ? "te escucho" : "escuchando";
+                    if (st === "thinking") return "pensando";
+                    if (st === "speaking") return "hablando";
+                    if (st === "error") return islandState.aiNote !== "" ? islandState.aiNote : "error";
+                    return "en espera";
+                }
+                font { family: Appearance.fontFamily; pixelSize: 11; weight: Font.DemiBold }
+                color: {
+                    var st = islandState.aiState;
+                    if (st === "speaking") return "#34d399";
+                    if (st === "listening") return islandState.aiUserSpeaking ? "#22d3ee" : "#93c5fd";
+                    if (st === "thinking") return "#c4b5fd";
+                    if (st === "connecting") return "#fbbf24";
+                    if (st === "error") return "#f87171";
+                    return Qt.rgba(1, 1, 1, 0.72);
+                }
+                elide: Text.ElideRight
+            }
+
+            // Botón colgar / alternar voz rápido
+            Rectangle {
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+                Layout.alignment: Qt.AlignVCenter
+                radius: 10
+                color: aiBtnMa.containsMouse
+                    ? (islandState.aiSession ? "#ef4444" : "#38bdf8")
+                    : Qt.rgba(1, 1, 1, 0.14)
+                Text {
+                    anchors.centerIn: parent
+                    text: islandState.aiSession ? "■" : "●"
+                    font.pixelSize: 8
+                    color: "#ffffff"
+                }
+                MouseArea {
+                    id: aiBtnMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: islandState.aiToggle()
                 }
             }
         }
@@ -1177,22 +1364,15 @@ PanelWindow {
                         Text {
                             text: {
                                 if (islandState.currentPage === 1) return "Pomodoro";
-                                if (islandState.currentPage === 2) return "Water";
-                                if (islandState.currentPage === 3) return "TodoList";
+                                if (islandState.currentPage === 2) return "TodoList";
                                 return "Shelf";
                             }
                             font { family: Appearance.fontFamily; pixelSize: 12; weight: Font.Bold }
                             color: "#ffffff"
                         }
-                        Text {
-                            visible: islandState.currentPage === 2
-                            text: "Reminder"
-                            font { family: Appearance.fontFamily; pixelSize: 12; weight: Font.Bold }
-                            color: "#3b9eff"
-                        }
                     }
 
-                    // Center: Clickable Status Ring (Battery / Water) + Date & Bold Time
+                    // Center: Battery Ring + Date & Bold Time
                     Row {
                         anchors.centerIn: parent
                         spacing: 6
@@ -1201,12 +1381,8 @@ PanelWindow {
                             id: statusRing
                             width: 14; height: 14
                             anchors.verticalCenter: parent.verticalCenter
-                            property real pct: islandState.statusRingMode === "water"
-                                ? islandState.waterProgress
-                                : Battery.percentage
-                            property color col: islandState.statusRingMode === "water"
-                                ? "#3b9eff"
-                                : (Battery.percentage <= 0.2 ? "#ff453a" : "#30d158")
+                            property real pct: Battery.percentage
+                            property color col: Battery.percentage <= 0.2 ? "#ff453a" : "#30d158"
                             onPctChanged: requestPaint()
                             onColChanged: requestPaint()
                             onPaint: {
@@ -1224,14 +1400,6 @@ PanelWindow {
                                 ctx.lineWidth = 2.2;
                                 ctx.lineCap = "round";
                                 ctx.stroke();
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    islandState.statusRingMode = (islandState.statusRingMode === "battery") ? "water" : "battery";
-                                    islandState.saveState();
-                                }
                             }
                         }
 
@@ -1332,20 +1500,15 @@ PanelWindow {
                             ctrl: islandState
                             visible: islandState.currentPage === 1
                         }
-                        WaterView {
+                        TodoView {
                             anchors.fill: parent
                             ctrl: islandState
                             visible: islandState.currentPage === 2
                         }
-                        TodoView {
-                            anchors.fill: parent
-                            ctrl: islandState
-                            visible: islandState.currentPage === 3
-                        }
                         ShelfView {
                             anchors.fill: parent
                             ctrl: islandState
-                            visible: islandState.currentPage === 4
+                            visible: islandState.currentPage === 3
                         }
                     }
 

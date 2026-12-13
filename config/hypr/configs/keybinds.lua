@@ -82,8 +82,6 @@ hl.bind(mainMod .. " + D", hl.dsp.exec_cmd("qs ipc -p " .. (os.getenv("HOME") or
 hl.bind(mainMod .. " + Z", hl.dsp.exec_cmd("zapfast"))
 hl.bind(mainMod .. " + ALT + L", hl.dsp.exec_cmd("localsend"))
 hl.bind(mainMod .. " + ALT + C", hl.dsp.exec_cmd("gnome-calculator"))
-hl.bind(mainMod .. " + SHIFT + P", hl.dsp.exec_cmd("bash -c 'echo powermenu > ${XDG_RUNTIME_DIR}/skwd/cmd'"))
--- hl.bind(mainMod .. " + P", hl.dsp.exec_cmd("bash ~/.config/hypr/scripts/toggle_waffle.sh"))
 hl.bind(mainMod .. " + N", hl.dsp.global("quickshell:wallpaperSelectorToggle"))
 hl.bind(mainMod .. " + I", hl.dsp.exec_cmd((os.getenv("HOME") or "") .. "/.local/bin/systemsettings"))
 
@@ -100,24 +98,10 @@ hl.bind(mainMod .. " + ALT + P", hl.dsp.exec_cmd("playerctl play-pause"))
 -- hl.bind(mainMod .. " + ALT + O", hl.dsp.exec_cmd("obsidian --ozone-platform=x11"))
 -- hl.bind(mainMod .. " + ALT + N", hl.dsp.exec_cmd("kitty -e nvim"))
 -- hl.bind(mainMod .. " + ALT + B", hl.dsp.exec_cmd("brave"))
-hl.bind(mainMod .. " + O", hl.dsp.exec_cmd("~/.config/hypr/scripts/qs_manager.sh toggle movies"))
-hl.bind(mainMod .. " + J", hl.dsp.exec_cmd("~/.config/hypr/scripts/qs_manager.sh toggle anime"))
-hl.bind(mainMod .. " + U", hl.dsp.exec_cmd("bash ~/.config/hypr/scripts/qs_manager.sh toggle focustime"))
-hl.bind(mainMod .. " + K", hl.dsp.exec_cmd("quickshell -p ~/.config/quickshell/TypewriterSplash.qml"))
 hl.bind(mainMod .. " + SPACE", hl.dsp.exec_cmd("qs ipc -p " .. (os.getenv("HOME") or "") .. "/.config/quickshell/macos call spotlight toggle"))
 hl.bind(mainMod .. " + G", hl.dsp.exec_cmd("qs ipc -p " .. (os.getenv("HOME") or "") .. "/.config/quickshell/macos call visualintel open"))
-hl.bind(mainMod .. " + V", hl.dsp.exec_cmd("bash ~/.config/hypr/scripts/quickshell/toggle_screenshot_browser.sh"))
--- hl.bind(mainMod .. " + H", hl.dsp.exec_cmd("bash ~/.config/hypr/scripts/toggle_macos.sh"))
+hl.bind(mainMod .. " + V", hl.dsp.exec_cmd("bash " .. (os.getenv("HOME") or "") .. "/antigravity-orb/toggle.sh"))
 hl.bind("XF86PowerOff", hl.dsp.exec_cmd("bash ~/.config/hypr/scripts/macos_lock.sh"), { locked = true })
--- زر للتبديل السريع بين الـ 2D التقليدي وعالم الـ 3D الحر
-hl.bind(mainMod .. " + BackSpace", hl.dsp.exec_cmd("hyprctl hypr3d"))
-if hl.plugin and hl.plugin.hypr3d and hl.plugin.hypr3d.toggle then
-    
-end
-
--- Siri desactivado
--- hl.bind(mainMod .. " + ALT + Space", hl.dsp.exec_cmd("qs ipc -p " .. (os.getenv("HOME") or "") .. "/.config/quickshell/macos call siri listen"))
--- pcall(require, "configs.siri")
 
 -- Trackpad gestures (System Settings › Trackpad)
 pcall(require, "configs.gestures")

@@ -188,6 +188,24 @@ Item {
                                     elide: Text.ElideRight
                                 }
 
+                                // Fecha límite opcional
+                                Rectangle {
+                                    visible: !!(modelData.due && String(modelData.due).length > 0)
+                                    height: 16
+                                    width: dueLbl.implicitWidth + 10
+                                    radius: 8
+                                    color: modelData.done ? Qt.rgba(1, 1, 1, 0.06) : Qt.rgba(0.96, 0.73, 0.26, 0.22)
+                                    border.width: 1
+                                    border.color: modelData.done ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0.96, 0.73, 0.26, 0.45)
+                                    Text {
+                                        id: dueLbl
+                                        anchors.centerIn: parent
+                                        text: modelData.due ? String(modelData.due) : ""
+                                        font { family: Appearance.fontFamily; pixelSize: 9; weight: Font.DemiBold }
+                                        color: modelData.done ? Qt.rgba(1, 1, 1, 0.40) : "#fbbf24"
+                                    }
+                                }
+
                                 // Delete button on hover
                                 Rectangle {
                                     visible: rowHover.hovered

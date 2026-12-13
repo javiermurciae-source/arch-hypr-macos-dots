@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Cliente mínimo del daemon antigravity-orb.
+
+Uso:
+  orbctl toggle        # conectar / colgar la voz
+  orbctl start|stop
+  orbctl status
+  orbctl transcript
+  orbctl pos 1500 900
+  orbctl prompt "texto"   # escribe en el CLI (por si quieres pedir algo por texto)
+  orbctl quit
+"""
+import os, sys, json, socket, time
+
+sock_path = os.environ.get("ORB_SOCK") or os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "antigravity-orb.sock")
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    msg = {"cmd": cmd}
+    if cmd in ("pos", "prompt", "raw", "show-image", "show-card"):
+        args = sys.argv[2:]
+        if cmd == "pos":
+            msg["x"], msg["y"] = int(args[0]), int(args[1])
+        elif cmd == "prompt":
+            msg["text"] = " ".join(args)
+        elif cmd == "show-image":
+            msg = {"cmd": "show_image", "path": args[0], "caption": " ".join(args[1:]) if len(args) > 1 else ""}
+        elif cmd == "show-card":
+            payload = json.loads(args[0]) if args else {}
+            payload["cmd"] = "show_card"
+            msg = payload
+        else:
+            msg["data"] = " ".join(args).replace("\\e", "\x1b").replace("\\r", "\r")
+    elif cmd in ("hide-image", "hide-card"):
+        msg = {"cmd": "hide_image"}
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2)
+        s.connect(sock_path)
+        s.sendall((json.dumps(msg) + "\n").encode())
+        s.settimeout(0.6)
+        events = []
+        reader = s.makefile()
+        deadline = time.time() + 0.6
+        while time.time() < deadline:
+            try:
+                line = reader.readline()
+                if not line:
+                    break
+                events.append(json.loads(line))
+            except (socket.timeout, ValueError):
+                break
+        wanted = cmd if cmd in ("transcript", "debug") else ("ok" if cmd in ("show-image", "show-card", "hide-image", "hide-card", "raw", "quit") else "state")
+        ev = next((e for e in reversed(events) if e.get("t") == wanted),
+                  events[-1] if events else None)
+        if ev:
+            if ev.get("t") == "state":
+                print(f"estado: {ev['state']}  sesión: {ev['session']}  nivel: {ev['level']}")
+                if ev.get("note"): print("nota:", ev["note"])
+                for ln in ev.get("transcript", [])[-6:]:
+                    print(f"  {ln['role']:6} {ln['text']}")
+            elif ev.get("t") == "transcript":
+                for ln in ev.get("lines", []):
+                    print(f"{ln['role']:6} {ln['text']}")
+            else:
+                print(json.dumps(ev, ensure_ascii=False))
+    except FileNotFoundError:
+        print("daemon no está corriendo", file=sys.stderr); sys.exit(1)
+    except Exception as e:
+        print("error:", e, file=sys.stderr); sys.exit(1)
+
+if __name__ == "__main__":
+    main()

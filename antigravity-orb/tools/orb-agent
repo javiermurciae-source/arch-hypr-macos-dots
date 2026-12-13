@@ -1,0 +1,1449 @@
+#!/usr/bin/env python3
+"""
+orb-agent — Herramienta ultrarrápida de escritorio para antigravity-orb (Hyprland/Wayland).
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+SOCK_PATH = os.environ.get("ORB_SOCK") or os.path.join(RUNTIME, "antigravity-orb.sock")
+LAST_RESULTS_FILE = os.path.join(RUNTIME, "antigravity-orb-last-results.json")
+INDEX_FILE = os.path.join(RUNTIME, "antigravity-orb-fd-index.txt")
+APPS_CACHE_FILE = os.path.join(RUNTIME, "antigravity-orb-apps.json")
+MPV_SOCK = os.path.join(RUNTIME, "antigravity-orb-mpv.sock")
+MPV_PID = os.path.join(RUNTIME, "antigravity-orb-mpv.pid")
+
+INDEX_TTL = 45.0
+APPS_TTL = 300.0
+UA = "AntigravityOrb/1.0 (+https://antigravity.google; desktop-assistant)"
+
+VIDEO_EXTS = {"mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "ts"}
+IMAGE_EXTS = {"png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "tiff", "heic"}
+AUDIO_EXTS = {"mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "wma"}
+DOC_EXTS = {"pdf", "doc", "docx", "odt", "xls", "xlsx", "ods", "ppt", "pptx", "txt", "md", "csv", "json"}
+
+FD_EXCLUDES = (
+    ".git", "node_modules", ".cache", ".venv", "venv", "__pycache__",
+    ".local/share/Trash", ".mozilla", ".config/Antigravity", ".config/chromium",
+    ".cargo", ".rustup", ".npm", ".gradle", ".m2", ".wine", ".steam", ".var",
+    "go/pkg", ".pyenv", ".nvm", ".bun", ".gemini/antigravity/brain",
+)
+
+
+# ---------------------------------------------------------------------------
+# Socket directo al daemon (< 1 ms, sin subprocesos)
+# ---------------------------------------------------------------------------
+def orb_send(payload: dict) -> bool:
+    if not os.path.exists(SOCK_PATH):
+        return False
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.8)
+        s.connect(SOCK_PATH)
+        s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode())
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def existing_dirs(*rels):
+    out = []
+    for r in rels:
+        p = os.path.expanduser(r)
+        if os.path.isdir(p) and p not in out:
+            out.append(p)
+    return out
+
+
+def save_last_results(paths):
+    try:
+        with open(LAST_RESULTS_FILE, "w") as f:
+            json.dump({"ts": time.time(), "paths": list(paths)}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def load_last_results():
+    try:
+        with open(LAST_RESULTS_FILE) as f:
+            return json.load(f).get("paths") or []
+    except Exception:
+        return []
+
+
+def fmt_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}TB"
+
+
+def fmt_age(mtime):
+    d = max(0, time.time() - mtime)
+    if d < 60:
+        return f"hace {int(d)}s"
+    if d < 3600:
+        return f"hace {int(d // 60)}m"
+    if d < 86400:
+        return f"hace {int(d // 3600)}h"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+
+
+def short_dir(path):
+    d = os.path.dirname(path)
+    if d.startswith(HOME):
+        d = "~" + d[len(HOME):]
+    return d or "/"
+
+
+def hypr_exec(cmd_str):
+    # En Hyprland-Lua, prefijos [...] en `hyprctl dispatch exec` dan error de sintaxis Lua;
+    # lanzar desacoplado en la sesión Wayland funciona siempre y más rápido.
+    if cmd_str.lstrip().startswith("["):
+        cmd_str = re.sub(r"^\s*\[[^\]]*\]\s*", "", cmd_str, count=1)
+    if shutil.which("hyprctl") and "'" not in cmd_str and '"' not in cmd_str:
+        res = subprocess.run(["hyprctl", "dispatch", "exec", cmd_str], capture_output=True, text=True)
+        if res.returncode == 0 and "error:" not in (res.stdout + res.stderr).lower():
+            return True
+    subprocess.Popen(
+        ["bash", "-c", cmd_str],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Búsqueda ultrarrápida: índice en tmpfs + pipeline directo fd | fzf
+# ---------------------------------------------------------------------------
+def _fd_cmd(search_dir, ftype="all"):
+    cmd = ["fd", "--absolute-path", "--color=never"]
+    for ex in FD_EXCLUDES:
+        cmd.extend(["--exclude", ex])
+    if ftype == "dir":
+        cmd.extend(["--type", "d"])
+    else:
+        cmd.extend(["--type", "f"])
+        exts = {"video": VIDEO_EXTS, "image": IMAGE_EXTS, "audio": AUDIO_EXTS, "doc": DOC_EXTS}.get(ftype)
+        if exts:
+            for e in sorted(exts):
+                cmd.extend(["-e", e])
+    cmd.extend([".", search_dir])
+    return cmd
+
+
+def _refresh_home_index_async():
+    if not shutil.which("fd"):
+        return
+    cmd = _fd_cmd(HOME, "all")
+    tmp = INDEX_FILE + f".{os.getpid()}.tmp"
+    sh = f"{' '.join(shlex.quote(c) for c in cmd)} > {shlex.quote(tmp)} 2>/dev/null && mv -f {shlex.quote(tmp)} {shlex.quote(INDEX_FILE)}"
+    subprocess.Popen(
+        ["bash", "-c", sh],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def fast_find_paths(query, search_dir=HOME, ftype="all", limit=10):
+    has_fzf = bool(shutil.which("fzf"))
+    has_fd = bool(shutil.which("fd"))
+    q = query.strip()
+
+    # Fast path: índice en RAM (tmpfs) para $HOME + ftype=all
+    if search_dir == HOME and ftype == "all" and has_fzf and os.path.isfile(INDEX_FILE):
+        try:
+            age = time.time() - os.path.getmtime(INDEX_FILE)
+            if age < INDEX_TTL and os.path.getsize(INDEX_FILE) > 0:
+                if age > INDEX_TTL * 0.5:
+                    _refresh_home_index_async()
+                if q:
+                    with open(INDEX_FILE, "rb") as f:
+                        res = subprocess.run(
+                            ["fzf", "--filter", q, "--ignore-case"],
+                            stdin=f, capture_output=True, text=True,
+                        )
+                    return [ln for ln in res.stdout.splitlines() if ln.strip()][:limit]
+                else:
+                    with open(INDEX_FILE, "r", errors="replace") as f:
+                        return [f.readline().strip() for _ in range(limit) if True]
+        except Exception:
+            pass
+
+    if not has_fd:
+        out = []
+        for root, dirs, files in os.walk(search_dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__", "venv")]
+            for name in files:
+                out.append(os.path.join(root, name))
+        if q:
+            out = fzf_filter(out, q)
+        return out[:limit]
+
+    cmd = _fd_cmd(search_dir, ftype)
+
+    # Si buscamos en HOME/all y el índice está ausente o viejo, generarlo mientras filtramos
+    if search_dir == HOME and ftype == "all":
+        _refresh_home_index_async()
+
+    if has_fzf and q:
+        p_fd = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p_fzf = subprocess.Popen(
+            ["fzf", "--filter", q, "--ignore-case"],
+            stdin=p_fd.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        p_fd.stdout.close()
+        out, _ = p_fzf.communicate()
+        p_fd.wait()
+        return [ln for ln in out.splitlines() if ln.strip()][:limit]
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    return (fzf_filter(lines, q) if q else lines)[:limit]
+
+
+def fzf_filter(lines, query):
+    if not lines:
+        return []
+    if not query.strip():
+        return lines
+    if not shutil.which("fzf"):
+        q = query.lower()
+        return [ln for ln in lines if q in ln.lower()]
+    proc = subprocess.run(
+        ["fzf", "--filter", query, "--ignore-case"],
+        input="\n".join(lines), text=True, capture_output=True,
+    )
+    if proc.returncode not in (0, 1):
+        return []
+    return [ln for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+# ---------------------------------------------------------------------------
+# Miniaturas rápidas de video (ffmpeg, cacheadas en tmpfs)
+# ---------------------------------------------------------------------------
+def make_video_thumb(video_path):
+    if not shutil.which("ffmpeg") or not os.path.isfile(video_path):
+        return ""
+    try:
+        st = os.stat(video_path)
+        key = hashlib.sha1(f"{video_path}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:12]
+        out = os.path.join(RUNTIME, f"antigravity-orb-vthumb-{key}.jpg")
+        if os.path.isfile(out) and os.path.getsize(out) > 256:
+            return out
+        # Seek rápido (-ss antes de -i) y escala 640px ancho
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", "0.5", "-i", video_path,
+             "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", out],
+            capture_output=True, timeout=4,
+        )
+        if res.returncode != 0 or not os.path.isfile(out) or os.path.getsize(out) < 256:
+            # Fallback frame 0 si el video dura < 0.5s
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", video_path,
+                 "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", out],
+                capture_output=True, timeout=4,
+            )
+        if os.path.isfile(out) and os.path.getsize(out) > 256:
+            return out
+    except Exception:
+        pass
+    return ""
+
+
+def preview_for_path(path):
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    if ext in IMAGE_EXTS:
+        return path
+    if ext in VIDEO_EXTS:
+        return make_video_thumb(path)
+    return ""
+
+
+def build_result_items(paths):
+    items = []
+    for i, p in enumerate(paths, 1):
+        try:
+            st = os.stat(p)
+            meta = f"{'carpeta' if os.path.isdir(p) else fmt_size(st.st_size)} · {fmt_age(st.st_mtime)} · {short_dir(p)}"
+        except OSError:
+            meta = short_dir(p)
+        ext = os.path.splitext(p)[1].lstrip(".").lower()
+        kind = "dir" if os.path.isdir(p) else ("video" if ext in VIDEO_EXTS else "image" if ext in IMAGE_EXTS else "audio" if ext in AUDIO_EXTS else "file")
+        items.append({"idx": i, "name": os.path.basename(p) or p, "meta": meta, "path": p, "kind": kind})
+    return items
+
+
+def print_and_show_results(paths, title="", source="", query="", show_card=True):
+    save_last_results(paths)
+    if not paths:
+        print("Sin resultados.")
+        return
+    items = build_result_items(paths)
+    for it in items:
+        print(f"{it['idx']}. {it['path']}  ({it['meta']})")
+    if show_card and os.path.exists(SOCK_PATH):
+        img = preview_for_path(paths[0])
+        orb_send({
+            "cmd": "show_card",
+            "title": title or "Resultados",
+            "body": "",
+            "image": img,
+            "source": source or "Búsqueda rápida",
+            "url": paths[0],
+            "query": query or "",
+            "items": items[:6],
+        })
+
+
+def resolve_target(target, prefer_type="all"):
+    if not target:
+        return None
+    t_low = target.strip().lower()
+    if t_low in ("ultimo", "último", "last"):
+        last = load_last_results()
+        return last[0] if last else None
+    m = re.fullmatch(r"#?(\d+)", t_low)
+    if m:
+        idx = int(m.group(1)) - 1
+        last = load_last_results()
+        if 0 <= idx < len(last):
+            return last[idx]
+    expanded = os.path.expanduser(target)
+    if os.path.exists(expanded):
+        return os.path.abspath(expanded)
+    matched = fast_find_paths(target, HOME, prefer_type, limit=10)
+    if not matched and prefer_type != "all":
+        matched = fast_find_paths(target, HOME, "all", limit=10)
+    if matched:
+        save_last_results(matched)
+        return matched[0]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Subcomandos: búsqueda y archivos
+# ---------------------------------------------------------------------------
+def cmd_find(args):
+    search_dir = os.path.expanduser(args.dir) if args.dir else HOME
+    matched = fast_find_paths(args.query, search_dir, args.type, limit=args.limit)
+    label = f"Búsqueda: {args.query}" if args.query else "Archivos"
+    print_and_show_results(
+        matched, title=label, source="fd + fzf",
+        query=args.query, show_card=not args.no_card,
+    )
+
+
+def cmd_latest(args):
+    kind = args.kind
+    results = []
+    titles = {
+        "recording": "Últimas grabaciones",
+        "video": "Últimos videos",
+        "screenshot": "Últimas capturas",
+        "image": "Últimas imágenes",
+        "audio": "Últimos audios",
+        "download": "Últimas descargas",
+        "file": "Archivos recientes",
+    }
+    if kind == "recording":
+        gsr_last = os.path.expanduser("~/.cache/gsr_last_saved")
+        if os.path.isfile(gsr_last):
+            try:
+                p = open(gsr_last).read().strip()
+                if p and os.path.isfile(p):
+                    results.append(p)
+            except Exception:
+                pass
+        dirs = existing_dirs("~/Vídeos/Grabaciones", "~/Videos/Grabaciones", "~/Vídeos", "~/Videos", "~/Descargas", "~/Downloads")
+        exts = VIDEO_EXTS
+    elif kind == "video":
+        dirs = existing_dirs("~/Vídeos", "~/Videos", "~/Descargas", "~/Downloads", "~/Escritorio")
+        exts = VIDEO_EXTS
+    elif kind in ("screenshot", "image"):
+        dirs = existing_dirs("~/Imágenes", "~/Pictures", "~/Descargas", "~/Downloads", "~/Escritorio")
+        exts = IMAGE_EXTS
+    elif kind == "audio":
+        dirs = existing_dirs("~/Música", "~/Music", "~/Descargas", "~/Downloads")
+        exts = AUDIO_EXTS
+    elif kind == "download":
+        dirs = existing_dirs("~/Descargas", "~/Downloads")
+        exts = None
+    else:
+        dirs = existing_dirs("~/Descargas", "~/Downloads", "~/Documentos", "~/Documents", "~/Escritorio", "~/Imágenes", "~/Vídeos", "~/Música")
+        exts = None
+
+    found = []
+    seen = set(results)
+    for d in dirs:
+        # Escaneo rápido con os.scandir hasta profundidad 3
+        stack = [(d, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        if e.name.startswith("."):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            if depth < 3:
+                                stack.append((e.path, depth + 1))
+                        elif e.is_file(follow_symlinks=False):
+                            if exts:
+                                ext = os.path.splitext(e.name)[1].lstrip(".").lower()
+                                if ext not in exts:
+                                    continue
+                            if e.path not in seen:
+                                try:
+                                    found.append((e.stat(follow_symlinks=False).st_mtime, e.path))
+                                    seen.add(e.path)
+                                except OSError:
+                                    pass
+            except OSError:
+                pass
+
+    found.sort(key=lambda x: x[0], reverse=True)
+    for _, f in found:
+        results.append(f)
+        if len(results) >= args.limit:
+            break
+
+    print_and_show_results(
+        results[: args.limit],
+        title=titles.get(kind, "Recientes"),
+        source="Archivos locales",
+        show_card=not args.no_card,
+    )
+
+
+def cmd_show_image(args):
+    q = args.target
+    if q.strip().lower() in ("latest", "ultima", "última", "screenshot", "captura"):
+        ns = argparse.Namespace(kind="image", limit=5, no_card=True)
+        # Reutilizar búsqueda rápida de latest image
+        dirs = existing_dirs("~/Imágenes", "~/Pictures", "~/Descargas", "~/Downloads", "~/Escritorio")
+        found = []
+        for d in dirs:
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if e.is_file(follow_symlinks=False):
+                            ext = os.path.splitext(e.name)[1].lstrip(".").lower()
+                            if ext in IMAGE_EXTS:
+                                found.append((e.stat(follow_symlinks=False).st_mtime, e.path))
+            except OSError:
+                pass
+        found.sort(key=lambda x: x[0], reverse=True)
+        path = found[0][1] if found else None
+        if found:
+            save_last_results([f for _, f in found[:10]])
+    else:
+        path = resolve_target(q, prefer_type="image")
+
+    if not path or not os.path.isfile(path):
+        print(f"Imagen no encontrada: {q}", file=sys.stderr)
+        sys.exit(1)
+
+    caption = args.caption or os.path.basename(path)
+    if not orb_send({"cmd": "show_image", "path": path, "caption": caption}):
+        print("No se pudo mostrar la imagen en el orbe.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Mostrando imagen flotante: {path}")
+
+
+def cmd_hide_image(_args):
+    orb_send({"cmd": "hide_image"})
+    print("Tarjeta flotante oculta.")
+
+
+def cmd_open(args):
+    path = resolve_target(args.target, prefer_type="all")
+    if not path:
+        print(f"No encontrado: {args.target}", file=sys.stderr)
+        sys.exit(1)
+
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    if args.float_win:
+        if ext in IMAGE_EXTS:
+            if orb_send({"cmd": "show_image", "path": path, "caption": os.path.basename(path)}):
+                print(f"Mostrando imagen flotante: {path}")
+                return
+        if ext in VIDEO_EXTS and shutil.which("mpv"):
+            qpath = shlex.quote(path)
+            hypr_exec(f"[float; size 800 450; center; pin] mpv --keep-open=yes --no-terminal -- {qpath}")
+            print(f"Abriendo video flotante: {path}")
+            return
+
+    if ext in AUDIO_EXTS and not args.external and shutil.which("mpv"):
+        _play_mpv_audio(path)
+        print(f"Reproduciendo audio: {path}")
+        return
+
+    # Apertura universal mediante xdg-open (documentos, PDFs, imágenes, videos, carpetas)
+    hypr_exec(f"xdg-open {shlex.quote(path)}")
+    print(f"Abierto con xdg-open: {path}")
+
+
+def cmd_term(args):
+    act = args.action
+    rest = args.params
+    if act == "open":
+        cwd = os.path.expanduser(" ".join(rest)) if rest else HOME
+        if not os.path.isdir(cwd):
+            cwd = HOME
+        hypr_exec(f"kitty --directory {shlex.quote(cwd)}")
+        print(f"Terminal abierta en: {cwd}")
+        return
+    if act == "run":
+        cmd_str = " ".join(rest).strip()
+        if not cmd_str:
+            print("Indica el comando a ejecutar en la terminal.", file=sys.stderr)
+            sys.exit(1)
+        hypr_exec(f"kitty --hold bash -lc {shlex.quote(cmd_str)}")
+        print(f"Ejecutando en terminal visible: {cmd_str}")
+        return
+    if act == "float":
+        cmd_str = " ".join(rest).strip()
+        if cmd_str:
+            hypr_exec(f"[float; size 900 540; center] kitty --hold bash -lc {shlex.quote(cmd_str)}")
+            print(f"Ejecutando en terminal flotante: {cmd_str}")
+        else:
+            hypr_exec("[float; size 900 540; center] kitty")
+            print("Terminal flotante abierta.")
+        return
+    print(f"Acción term desconocida: {act}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Apps (.desktop cacheado en tmpfs)
+# ---------------------------------------------------------------------------
+def _load_desktop_apps():
+    try:
+        if os.path.isfile(APPS_CACHE_FILE) and (time.time() - os.path.getmtime(APPS_CACHE_FILE)) < APPS_TTL:
+            return json.load(open(APPS_CACHE_FILE))
+    except Exception:
+        pass
+
+    import configparser
+    import glob
+
+    entries = []
+    app_dirs = [
+        os.path.expanduser("~/.local/share/applications"),
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    seen = set()
+    for d in app_dirs:
+        if not os.path.isdir(d):
+            continue
+        for f in glob.glob(os.path.join(d, "*.desktop")):
+            base = os.path.basename(f)
+            if base in seen:
+                continue
+            seen.add(base)
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(f, encoding="utf-8")
+                sec = cp["Desktop Entry"]
+                if sec.get("NoDisplay", "").lower() == "true" or sec.get("Hidden", "").lower() == "true":
+                    continue
+                if sec.get("Type", "Application") != "Application":
+                    continue
+                name = sec.get("Name", "")
+                exec_cmd = sec.get("Exec", "")
+                if not name or not exec_cmd:
+                    continue
+                generic = sec.get("GenericName", "")
+                keywords = sec.get("Keywords", "")
+                clean_exec = re.sub(r"\s+%[fFuUdDnNickvm]", "", exec_cmd).strip()
+                entries.append(f"{name} | {generic} | {base[:-8]} | {keywords}\t{clean_exec}")
+            except Exception:
+                continue
+    try:
+        with open(APPS_CACHE_FILE, "w") as f:
+            json.dump(entries, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return entries
+
+
+def cmd_app(args):
+    query = " ".join(args.query).strip()
+    if not query:
+        print("Especifica el nombre de la app.", file=sys.stderr)
+        sys.exit(1)
+
+    aliases = {
+        "navegador": "firefox",
+        "archivos": "nautilus",
+        "explorador": "nautilus",
+        "terminal": "kitty",
+        "consola": "kitty",
+        "calculadora": "gnome-calculator",
+        "editor": "antigravity",
+        "ajustes": "systemsettings",
+        "configuracion": "systemsettings",
+        "configuración": "systemsettings",
+        "musica": "youtube-music",
+        "música": "youtube-music",
+    }
+    q_eff = aliases.get(query.lower(), query)
+
+    if shutil.which(q_eff.lower()) and " " not in q_eff:
+        hypr_exec(q_eff.lower())
+        print(f"App lanzada: {q_eff.lower()}")
+        return
+
+    matched = fzf_filter(_load_desktop_apps(), q_eff)
+    if matched:
+        best = matched[0]
+        title = best.split(" | ", 1)[0].strip()
+        exec_cmd = best.split("\t", 1)[1].strip()
+        hypr_exec(exec_cmd)
+        print(f"App lanzada: {title} ({exec_cmd})")
+        return
+
+    print(f"No encontré ninguna app para: {query}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Escritorio Hyprland
+# ---------------------------------------------------------------------------
+def cmd_desk(args):
+    sub = args.action
+    rest = args.params
+
+    if sub == "ws":
+        if not rest:
+            sys.exit(1)
+        t = rest[0].lower()
+        if t in ("special", "magic"):
+            subprocess.run(["hyprctl", "dispatch", "togglespecialworkspace", "magic"], check=False)
+            print("Workspace especial (magic) alternado.")
+        elif t in ("next", "siguiente", "derecha", "right"):
+            subprocess.run(["hyprctl", "dispatch", "workspace", "e+1"], check=False)
+            print("Movido al siguiente escritorio.")
+        elif t in ("prev", "anterior", "izquierda", "left"):
+            subprocess.run(["hyprctl", "dispatch", "workspace", "e-1"], check=False)
+            print("Movido al escritorio anterior.")
+        elif t in ("previous", "ultimo", "último", "back"):
+            subprocess.run(["hyprctl", "dispatch", "workspace", "previous"], check=False)
+            print("Vuelto al escritorio anterior.")
+        else:
+            subprocess.run(["hyprctl", "dispatch", "workspace", t], check=False)
+            print(f"Cambiado al escritorio {t}.")
+        return
+
+    if sub == "windows":
+        res = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+        clients = json.loads(res.stdout or "[]")
+        clients.sort(key=lambda c: (c.get("workspace", {}).get("id", 0), c.get("class", "")))
+        for c in clients:
+            ws = c.get("workspace", {}).get("name", "?")
+            cls = c.get("class", "")
+            title = c.get("title", "")[:70]
+            addr = c.get("address", "")
+            print(f"[ws {ws}] {cls} — {title} ({addr})")
+        return
+
+    if sub == "focus":
+        query = " ".join(rest).strip()
+        res = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+        clients = json.loads(res.stdout or "[]")
+        lines = [
+            f"{c.get('class', '')} | {c.get('title', '')} | ws:{c.get('workspace', {}).get('name', '')}\t{c.get('address', '')}"
+            for c in clients
+        ]
+        matched = fzf_filter(lines, query)
+        if not matched:
+            print(f"No hay ventana abierta que coincida con: {query}", file=sys.stderr)
+            sys.exit(1)
+        best = matched[0]
+        addr = best.split("\t", 1)[1].strip()
+        desc = best.split("\t", 1)[0].strip()
+        subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], check=False)
+        print(f"Enfocada: {desc}")
+        return
+
+    if sub == "move":
+        if not rest:
+            sys.exit(1)
+        ws = rest[0]
+        if len(rest) > 1:
+            query = " ".join(rest[1:])
+            res = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+            clients = json.loads(res.stdout or "[]")
+            lines = [f"{c.get('class', '')} | {c.get('title', '')}\t{c.get('address', '')}" for c in clients]
+            matched = fzf_filter(lines, query)
+            if matched:
+                addr = matched[0].split("\t", 1)[1].strip()
+                subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{ws},address:{addr}"], check=False)
+                print(f"Ventana movida al escritorio {ws}.")
+                return
+        subprocess.run(["hyprctl", "dispatch", "movetoworkspace", ws], check=False)
+        print(f"Ventana activa movida al escritorio {ws}.")
+        return
+
+    if sub == "float":
+        subprocess.run(["hyprctl", "dispatch", "togglefloating"], check=False)
+        print("Modo flotante alternado.")
+    elif sub == "fullscreen":
+        subprocess.run(["hyprctl", "dispatch", "fullscreen", "0"], check=False)
+        print("Pantalla completa alternada.")
+    elif sub == "close":
+        subprocess.run(["hyprctl", "dispatch", "killactive"], check=False)
+        print("Ventana activa cerrada.")
+    elif sub == "minimize":
+        subprocess.run(["python3", os.path.expanduser("~/.config/hypr/scripts/minimize_window.py"), "min"], check=False)
+        print("Ventana minimizada.")
+    elif sub == "restore":
+        subprocess.run(["python3", os.path.expanduser("~/.config/hypr/scripts/minimize_window.py"), "restore"], check=False)
+        print("Ventana restaurada.")
+    elif sub == "vol":
+        v = (rest[0] if rest else "status").lower()
+        if v in ("up", "subir", "+"):
+            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "10%+"], check=False)
+        elif v in ("down", "bajar", "-"):
+            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"], check=False)
+        elif v in ("mute", "silenciar", "toggle"):
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], check=False)
+        elif v != "status":
+            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", v], check=False)
+        out = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True)
+        print(out.stdout.strip())
+    elif sub == "bright":
+        v = (rest[0] if rest else "status").lower()
+        if v in ("up", "subir", "+"):
+            subprocess.run(["brightnessctl", "s", "10%+"], check=False)
+        elif v in ("down", "bajar", "-"):
+            subprocess.run(["brightnessctl", "s", "10%-"], check=False)
+        elif v != "status":
+            subprocess.run(["brightnessctl", "s", v], check=False)
+        out = subprocess.run(["brightnessctl", "i"], capture_output=True, text=True)
+        print(" | ".join(out.stdout.splitlines()[:2]))
+    elif sub == "screenshot":
+        mode = rest[0] if rest else "output"
+        hypr_exec(f"bash {shlex.quote(os.path.expanduser('~/.config/hypr/scripts/capture.sh'))} {shlex.quote(mode)}")
+        print(f"Captura lanzada ({mode}).")
+    elif sub == "record":
+        mode = rest[0] if rest else "screen"
+        hypr_exec(f"bash {shlex.quote(os.path.expanduser('~/.config/hypr/scripts/record_screen.sh'))} {shlex.quote(mode)}")
+        print(f"Grabación alternada ({mode}).")
+    else:
+        print(f"Acción desk desconocida: {sub}", file=sys.stderr)
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Música
+# ---------------------------------------------------------------------------
+def _stop_mpv():
+    if os.path.isfile(MPV_PID):
+        try:
+            os.kill(int(open(MPV_PID).read().strip()), 15)
+        except Exception:
+            pass
+        try:
+            os.unlink(MPV_PID)
+        except OSError:
+            pass
+    try:
+        os.unlink(MPV_SOCK)
+    except OSError:
+        pass
+
+
+def _play_mpv_audio(path):
+    _stop_mpv()
+    p = subprocess.Popen(
+        ["mpv", "--no-video", "--no-terminal", f"--input-ipc-server={MPV_SOCK}", path],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    with open(MPV_PID, "w") as f:
+        f.write(str(p.pid))
+
+
+def _yt_search_first(query):
+    """Resuelve (videoId, title, thumb_url) en ~200 ms sin API key."""
+    import urllib.parse
+    q = query.strip()
+    # Probar query original y variantes si falla
+    candidates = [q]
+    if "music" not in q.lower() and "audio" not in q.lower():
+        candidates.append(q + " audio")
+
+    for cand in candidates:
+        url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(cand)
+        raw, _ = _http_get(
+            url, timeout=7, max_bytes=800_000,
+            accept="text/html",
+            ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+        )
+        text = raw.decode("utf-8", "replace")
+        # Patrón 1: runs de texto
+        m = re.search(
+            r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{.*?"text":"([^"]+)"',
+            text,
+        )
+        if not m:
+            # Patrón 2: runs array
+            m = re.search(
+                r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"]+)"',
+                text,
+            )
+        if m:
+            vid = m.group(1)
+            title = m.group(2).encode("utf-8").decode("unicode_escape", "replace")
+            thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            return vid, title, thumb
+    return None
+
+
+def _ytm_api(method, path, body=None, timeout=2.5):
+    import urllib.request
+    url = f"http://127.0.0.1:26538{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        return r.status, (json.loads(raw.decode()) if raw else None)
+
+
+def _find_vid_in_queue(queue_data, vid):
+    items = (queue_data or {}).get("items") or []
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
+        r = it.get("playlistPanelVideoRenderer")
+        if not r and "playlistPanelVideoWrapperRenderer" in it:
+            r = (it["playlistPanelVideoWrapperRenderer"].get("primaryRenderer") or {}).get("playlistPanelVideoRenderer")
+        if isinstance(r, dict) and r.get("videoId") == vid:
+            return idx
+    return None
+
+
+def _ytm_ping(timeout=0.4):
+    try:
+        st, data = _ytm_api("GET", "/api/v1/song", timeout=timeout)
+        return st in (200, 204), data
+    except Exception:
+        return False, None
+
+
+def _ensure_ytm_running(max_wait=8.0):
+    ok, _ = _ytm_ping(timeout=0.35)
+    if ok:
+        return True
+    if not shutil.which("youtube-music"):
+        return False
+    # Lanzar la app YouTube Music desacoplada si no está corriendo
+    running = subprocess.run(["pidof", "youtube-music"], capture_output=True).returncode == 0
+    if not running:
+        subprocess.Popen(
+            ["youtube-music"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        ok, _ = _ytm_ping(timeout=0.4)
+        if ok:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def _play_youtube_song(query):
+    import threading
+
+    # Lanzar YouTube Music en paralelo mientras buscamos el videoId (~250 ms)
+    ytm_ready = {"ok": False}
+    def _boot():
+        ytm_ready["ok"] = _ensure_ytm_running(max_wait=8.0)
+
+    t_boot = threading.Thread(target=_boot, daemon=True)
+    t_boot.start()
+
+    found = _yt_search_first(query)
+    if not found:
+        print(f"No encontré la canción: {query}", file=sys.stderr)
+        sys.exit(1)
+    vid, title, thumb = found
+    watch_url = f"https://music.youtube.com/watch?v={vid}"
+
+    t_boot.join(timeout=8.5)
+
+    # 1. Vía principal: app YouTube Music local (127.0.0.1:26538)
+    if ytm_ready["ok"]:
+        try:
+            # Reintentar encolado brevemente si la app acaba de abrir y el DOM aún hidrata
+            idx = None
+            for attempt in range(4):
+                try:
+                    _ytm_api("POST", "/api/v1/queue", {"videoId": vid, "insertPosition": "INSERT_AFTER_CURRENT_VIDEO"}, timeout=2.5)
+                except Exception:
+                    pass
+                for _ in range(6):
+                    time.sleep(0.2)
+                    try:
+                        _, qdata = _ytm_api("GET", "/api/v1/queue", timeout=1.5)
+                        idx = _find_vid_in_queue(qdata, vid)
+                        if idx is not None:
+                            break
+                    except Exception:
+                        pass
+                if idx is not None:
+                    break
+                time.sleep(0.4)
+
+            if idx is not None:
+                _ytm_api("PATCH", "/api/v1/queue", {"index": idx}, timeout=2.5)
+            else:
+                _ytm_api("POST", "/api/v1/next", timeout=2.5)
+
+            song_now = None
+            for _ in range(5):
+                time.sleep(0.35)
+                try:
+                    _ytm_api("POST", "/api/v1/play", timeout=2.0)
+                    _, song_now = _ytm_api("GET", "/api/v1/song", timeout=1.5)
+                    if song_now and song_now.get("videoId") == vid and not song_now.get("isPaused"):
+                        break
+                except Exception:
+                    pass
+
+            shown_title = (song_now or {}).get("title") or title
+            shown_artist = (song_now or {}).get("artist") or ""
+            body_txt = f"{shown_artist} — Reproduciendo en YouTube Music".strip(" —")
+            _send_card(title=shown_title, body=body_txt, image=thumb, source="YouTube Music", url=watch_url)
+            print(f"Reproduciendo en YouTube Music: {shown_title}" + (f" ({shown_artist})" if shown_artist else ""))
+            return
+        except Exception:
+            pass
+
+    # 2. Fallback: abrir directo el watch?v=<id> y forzar play por MPRIS
+    subprocess.run(["playerctl", "-a", "pause"], capture_output=True)
+    hypr_exec(f"xdg-open {shlex.quote(watch_url)}")
+    for _ in range(12):
+        time.sleep(0.5)
+        st = subprocess.run(["playerctl", "-p", "firefox", "status"], capture_output=True, text=True).stdout.strip()
+        if st.lower() == "playing":
+            break
+        if st.lower() == "paused":
+            subprocess.run(["playerctl", "-p", "firefox", "play"], capture_output=True)
+    _send_card(title=title, body="Abierto en YouTube Music", image=thumb, source="YouTube Music", url=watch_url)
+    print(f"Reproduciendo: {title} ({watch_url})")
+
+
+def cmd_music(args):
+    sub = args.action
+    rest = args.params
+
+    if sub == "status":
+        res = subprocess.run(
+            ["playerctl", "metadata", "--format", "{{playerName}}: {{status}} — {{artist}} - {{title}}"],
+            capture_output=True, text=True,
+        )
+        print(res.stdout.strip() or "Sin reproductor MPRIS activo.")
+        return
+
+    # "music play <canción>" busca y reproduce de inmediato; "music play" sin args reanuda
+    if sub == "play" and rest:
+        _play_youtube_song(" ".join(rest).strip())
+        return
+
+    if sub in ("play", "pause", "next", "prev", "previous", "toggle", "play-pause"):
+        act = {"toggle": "play-pause", "prev": "previous"}.get(sub, sub)
+        res = subprocess.run(["playerctl", act], capture_output=True, text=True)
+        if res.returncode == 0:
+            st = subprocess.run(
+                ["playerctl", "metadata", "--format", "{{status}}: {{artist}} - {{title}}"],
+                capture_output=True, text=True,
+            )
+            print(st.stdout.strip() or f"Música: {act}")
+        else:
+            print("No hay reproductor activo en playerctl.", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if sub == "stop":
+        _stop_mpv()
+        subprocess.run(["playerctl", "-a", "pause"], capture_output=True)
+        print("Música detenida.")
+        return
+
+    if sub == "play-file":
+        query = " ".join(rest).strip()
+        dirs = existing_dirs("~/Música", "~/Music", "~/Descargas", "~/Downloads")
+        matched = []
+        for d in dirs:
+            matched.extend(fast_find_paths(query, d, "audio", limit=10))
+        if not matched:
+            print(f"No encontré audio local para: {query}", file=sys.stderr)
+            sys.exit(1)
+        save_last_results(matched[:10])
+        _play_mpv_audio(matched[0])
+        print(f"Reproduciendo: {matched[0]}")
+        return
+
+    if sub == "play-web":
+        query = " ".join(rest).strip()
+        if not query:
+            print("Indica qué canción o artista reproducir.", file=sys.stderr)
+            sys.exit(1)
+        _play_youtube_song(query)
+        return
+
+    print(f"Acción music desconocida: {sub}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# HTTP rápido (gzip) + tarjetas flotantes + Wikipedia 1-shot + portapapeles
+# ---------------------------------------------------------------------------
+def _http_get(url, timeout=6, max_bytes=350_000, accept="*/*", ua=UA):
+    import gzip
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ua,
+        "Accept": accept,
+        "Accept-Encoding": "gzip",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read(max_bytes)
+        if r.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return raw, r.geturl()
+
+
+def _download_image(url):
+    import urllib.parse
+    if not url:
+        return ""
+    if os.path.isfile(os.path.expanduser(url)):
+        return os.path.abspath(os.path.expanduser(url))
+    if not url.startswith(("http://", "https://")):
+        return ""
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+        ext = ".jpg"
+    out = os.path.join(RUNTIME, f"antigravity-orb-img-{hashlib.sha1(url.encode()).hexdigest()[:12]}{ext}")
+    if os.path.isfile(out) and os.path.getsize(out) > 256:
+        return out
+    try:
+        data, _ = _http_get(url, timeout=6, max_bytes=4_000_000)
+        if len(data) > 256:
+            with open(out, "wb") as f:
+                f.write(data)
+            return out
+    except Exception:
+        pass
+    return ""
+
+
+def _send_card(title="", body="", image="", source="", url="", query="", items=None):
+    img_path = _download_image(image) if image else ""
+    return orb_send({
+        "cmd": "show_card",
+        "title": title or "",
+        "body": body or "",
+        "image": img_path,
+        "source": source or "",
+        "url": url or img_path,
+        "query": query or "",
+        "items": items or [],
+    })
+
+
+def cmd_card(args):
+    if not _send_card(
+        title=args.title, body=args.body, image=args.image,
+        source=args.source, url=args.url, query=args.query,
+    ):
+        print("No se pudo mostrar la tarjeta (¿está el orbe activo?).", file=sys.stderr)
+        sys.exit(1)
+    print(f"Tarjeta flotante mostrada: {args.title or args.source or 'ok'}")
+
+
+def _wiki_lookup_fast(query, lang="es"):
+    """Una sola petición HTTP (gzip) a Wikipedia con extracto + miniatura 720px + URL."""
+    import urllib.parse
+
+    for lg in (lang, "en" if lang != "en" else "es"):
+        try:
+            u = (
+                f"https://{lg}.wikipedia.org/w/api.php?action=query&format=json&formatversion=2"
+                f"&generator=search&gsrsearch={urllib.parse.quote(query)}&gsrlimit=1"
+                f"&prop=extracts|pageimages|info&exintro=1&explaintext=1&exsentences=4"
+                f"&pithumbsize=720&inprop=url&redirects=1"
+            )
+            raw, _ = _http_get(u, timeout=6, accept="application/json")
+            data = json.loads(raw.decode("utf-8", "replace"))
+            pages = (data.get("query") or {}).get("pages") or []
+            if not pages:
+                continue
+            pg = pages[0]
+            extract = (pg.get("extract") or "").strip()
+            if not extract:
+                continue
+            thumb = (pg.get("thumbnail") or {}).get("source", "")
+            return {
+                "title": pg.get("title") or query,
+                "extract": extract,
+                "image": thumb,
+                "url": pg.get("fullurl") or "",
+                "source": f"Wikipedia ({lg.upper()})",
+            }
+        except Exception:
+            continue
+    return None
+
+
+def cmd_who(args):
+    query = " ".join(args.query).strip()
+    info = _wiki_lookup_fast(query, lang=args.lang)
+    if not info:
+        print(f"No encontré información en Wikipedia para: {query}", file=sys.stderr)
+        sys.exit(1)
+    if not args.no_card:
+        # Mostrar texto al instante y actualizar con imagen si tarda
+        if info["image"]:
+            _send_card(
+                title=info["title"], body=info["extract"][:750],
+                image=info["image"], source=info["source"],
+                url=info["url"], query=args.question or "",
+            )
+        else:
+            _send_card(
+                title=info["title"], body=info["extract"][:750],
+                source=info["source"], url=info["url"], query=args.question or "",
+            )
+    print(f"Título: {info['title']}")
+    print(f"Fuente: {info['source']} ({info['url']})")
+    if info["image"]:
+        print(f"Imagen: {info['image']}")
+    print(info["extract"])
+
+
+def _read_clipboard():
+    if shutil.which("wl-paste"):
+        types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True).stdout.splitlines()
+        for t in ("text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING"):
+            if t in types or not types:
+                res = subprocess.run(
+                    ["wl-paste", "--no-newline", "--type", t] if t in types else ["wl-paste", "--no-newline"],
+                    capture_output=True, text=True,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return "text", res.stdout.strip()
+        for t in ("image/png", "image/jpeg", "image/webp"):
+            if t in types:
+                ext = "." + t.split("/")[1]
+                out = os.path.join(RUNTIME, f"antigravity-orb-clip{ext}")
+                res = subprocess.run(["wl-paste", "--type", t], capture_output=True)
+                if res.returncode == 0 and res.stdout:
+                    with open(out, "wb") as f:
+                        f.write(res.stdout)
+                    return "image", out
+    return "empty", ""
+
+
+def cmd_clipboard(_args):
+    kind, val = _read_clipboard()
+    if kind == "empty":
+        print("Portapapeles vacío.")
+        return
+    if kind == "image":
+        print(f"[imagen en portapapeles]: {val}")
+        return
+    print(val[:8000])
+
+
+def cmd_fetch(args):
+    import html
+    import urllib.parse
+
+    target = " ".join(args.target).strip()
+    if not target or target.lower() in ("clipboard", "portapapeles", "clip"):
+        kind, val = _read_clipboard()
+        if kind != "text" or not val:
+            print("No hay URL o texto en el portapapeles.", file=sys.stderr)
+            sys.exit(1)
+        m = re.search(r"https?://[^\s<>\"']+", val)
+        if not m:
+            print("TIPO: texto_portapapeles")
+            print(val[:8000])
+            return
+        url = m.group(0)
+    else:
+        url = target if target.startswith(("http://", "https://")) else "https://" + target
+
+    try:
+        raw_bytes, final_url = _http_get(
+            url, timeout=8, max_bytes=350_000,
+            accept="text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+            ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+        )
+        raw = raw_bytes.decode("utf-8", "replace")
+    except Exception as e:
+        print(f"Error al leer {url}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", raw, re.I | re.S)
+    title = html.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else ""
+    og_img_m = re.search(
+        r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+        raw, re.I,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+        raw, re.I,
+    )
+    og_img = urllib.parse.urljoin(final_url, html.unescape(og_img_m.group(1))) if og_img_m else ""
+    domain = urllib.parse.urlparse(final_url).netloc.removeprefix("www.")
+
+    cleaned = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header)[^>]*>.*?</\1>", " ", raw)
+    cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(re.sub(r"\s+", " ", cleaned)).strip()
+
+    print(f"URL: {final_url}")
+    print(f"DOMINIO: {domain}")
+    print(f"TITULO: {title}")
+    if og_img:
+        print(f"IMAGEN: {og_img}")
+    print("CONTENIDO:")
+    print(cleaned[:3500])
+
+
+SKILLS_ROOT = os.environ.get("ORB_SKILLS_DIR") or os.path.join(HOME, "ag-backup-2026-11-24-1037", "ag", "sk")
+SKILLS_CACHE = os.path.join(RUNTIME, "antigravity-orb-skills.json")
+
+
+def _load_skills_catalog():
+    try:
+        if os.path.isfile(SKILLS_CACHE) and (time.time() - os.path.getmtime(SKILLS_CACHE)) < 300:
+            return json.load(open(SKILLS_CACHE))
+    except Exception:
+        pass
+    out = []
+    if os.path.isdir(SKILLS_ROOT):
+        for name in sorted(os.listdir(SKILLS_ROOT)):
+            md = os.path.join(SKILLS_ROOT, name, "SKILL.md")
+            if not os.path.isfile(md):
+                continue
+            try:
+                head = open(md, errors="replace").read(500)
+                m = re.search(r"description:\s*[>|]-?\s*\n\s*(.+)|description:\s*\"?([^\n\"]+)", head)
+                desc = (m.group(1) or m.group(2)).strip()[:120] if m else ""
+            except Exception:
+                desc = ""
+            out.append({"name": name, "desc": desc, "path": md})
+    try:
+        with open(SKILLS_CACHE, "w") as f:
+            json.dump(out, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return out
+
+
+def cmd_skill(args):
+    q = " ".join(args.query).strip()
+    catalog = _load_skills_catalog()
+    if not catalog:
+        print(f"No hay skills en {SKILLS_ROOT}", file=sys.stderr)
+        sys.exit(1)
+    if not q or q.lower() in ("list", "lista", "all", "todas"):
+        print("Skills disponibles (" + str(len(catalog)) + "): " + ", ".join(s["name"] for s in catalog))
+        return
+    lines = [f"{s['name']} | {s['desc']}\t{s['path']}" for s in catalog]
+    matched = fzf_filter(lines, q)[: args.limit]
+    if not matched:
+        print(f"Sin skill coincidente para: {q}", file=sys.stderr)
+        sys.exit(1)
+    for i, ln in enumerate(matched, 1):
+        left, path = ln.split("\t", 1)
+        print(f"{i}. {left}\n   -> {path}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="orb-agent")
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    p_find = sp.add_parser("find")
+    p_find.add_argument("query", nargs="*", default=[])
+    p_find.add_argument("--type", default="all", choices=["all", "video", "image", "audio", "doc", "dir"])
+    p_find.add_argument("--dir", default="")
+    p_find.add_argument("--limit", type=int, default=8)
+    p_find.add_argument("--no-card", action="store_true")
+
+    p_lat = sp.add_parser("latest")
+    p_lat.add_argument("kind", choices=["recording", "video", "screenshot", "image", "audio", "download", "file"])
+    p_lat.add_argument("--limit", type=int, default=5)
+    p_lat.add_argument("--no-card", action="store_true")
+
+    p_open = sp.add_parser("open")
+    p_open.add_argument("target", nargs="+")
+    p_open.add_argument("--float", dest="float_win", action="store_true")
+    p_open.add_argument("--external", action="store_true")
+
+    p_img = sp.add_parser("show-image")
+    p_img.add_argument("target", nargs="+")
+    p_img.add_argument("--caption", default="")
+
+    sp.add_parser("hide-image")
+    sp.add_parser("hide-card")
+    sp.add_parser("warm")
+
+    p_card = sp.add_parser("card")
+    p_card.add_argument("--title", default="")
+    p_card.add_argument("--body", default="")
+    p_card.add_argument("--image", default="")
+    p_card.add_argument("--source", default="")
+    p_card.add_argument("--url", default="")
+    p_card.add_argument("--query", default="")
+
+    p_who = sp.add_parser("who")
+    p_who.add_argument("query", nargs="+")
+    p_who.add_argument("--lang", default="es")
+    p_who.add_argument("--question", default="")
+    p_who.add_argument("--no-card", action="store_true")
+
+    sp.add_parser("clipboard")
+
+    p_fetch = sp.add_parser("fetch")
+    p_fetch.add_argument("target", nargs="*", default=[])
+
+    p_app = sp.add_parser("app")
+    p_app.add_argument("query", nargs="+")
+
+    p_desk = sp.add_parser("desk")
+    p_desk.add_argument("action")
+    p_desk.add_argument("params", nargs="*")
+
+    p_mus = sp.add_parser("music")
+    p_mus.add_argument("action")
+    p_mus.add_argument("params", nargs="*")
+
+    # Asistente personal (lazy import de assistant_cmds)
+    p_tm = sp.add_parser("timer")
+    p_tm.add_argument("action", choices=["set", "list", "cancel"])
+    p_tm.add_argument("params", nargs="*")
+
+    p_al = sp.add_parser("alarm")
+    p_al.add_argument("action", choices=["set", "list", "cancel"])
+    p_al.add_argument("params", nargs="*")
+
+    p_rm = sp.add_parser("remind")
+    p_rm.add_argument("action", choices=["set", "list", "cancel"])
+    p_rm.add_argument("params", nargs="*")
+
+    p_fire = sp.add_parser("_fire")
+    p_fire.add_argument("id")
+
+    p_nt = sp.add_parser("note")
+    p_nt.add_argument("action", choices=["add", "list", "del"])
+    p_nt.add_argument("params", nargs="*")
+
+    p_td = sp.add_parser("todo")
+    p_td.add_argument("action", choices=["add", "list", "done", "del", "clear"])
+    p_td.add_argument("params", nargs="*")
+    p_td.add_argument("--due", default="")
+
+    p_rp = sp.add_parser("repo")
+    p_rp.add_argument("target", nargs="*", default=[])
+
+    p_sk = sp.add_parser("skill")
+    p_sk.add_argument("query", nargs="*", default=[])
+    p_sk.add_argument("--limit", type=int, default=3)
+
+    p_wt = sp.add_parser("weather")
+    p_wt.add_argument("city", nargs="*", default=[])
+
+    p_ca = sp.add_parser("calc")
+    p_ca.add_argument("expr", nargs="+")
+
+    p_cv = sp.add_parser("convert")
+    p_cv.add_argument("value")
+    p_cv.add_argument("src")
+    p_cv.add_argument("dst")
+
+    p_fx = sp.add_parser("fx")
+    p_fx.add_argument("amount")
+    p_fx.add_argument("src")
+    p_fx.add_argument("dst")
+
+    p_sy = sp.add_parser("sys")
+    p_sy.add_argument("action", choices=["status", "time", "copy", "lock", "wifi", "bt", "power"])
+    p_sy.add_argument("params", nargs="*")
+
+    p_tr = sp.add_parser("term")
+    p_tr.add_argument("action", choices=["open", "run", "float"])
+    p_tr.add_argument("params", nargs="*")
+
+    args = p.parse_args()
+    if args.cmd == "find":
+        args.query = " ".join(args.query)
+        cmd_find(args)
+    elif args.cmd == "latest":
+        cmd_latest(args)
+    elif args.cmd == "open":
+        args.target = " ".join(args.target)
+        cmd_open(args)
+    elif args.cmd == "show-image":
+        args.target = " ".join(args.target)
+        cmd_show_image(args)
+    elif args.cmd in ("hide-image", "hide-card"):
+        cmd_hide_image(args)
+    elif args.cmd == "warm":
+        _refresh_home_index_async()
+        _load_desktop_apps()
+    elif args.cmd == "card":
+        cmd_card(args)
+    elif args.cmd == "who":
+        cmd_who(args)
+    elif args.cmd == "clipboard":
+        cmd_clipboard(args)
+    elif args.cmd == "fetch":
+        cmd_fetch(args)
+    elif args.cmd == "app":
+        cmd_app(args)
+    elif args.cmd == "desk":
+        cmd_desk(args)
+    elif args.cmd == "music":
+        cmd_music(args)
+    elif args.cmd == "term":
+        cmd_term(args)
+    elif args.cmd == "skill":
+        cmd_skill(args)
+    else:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import assistant_cmds as ac
+        dispatch = {
+            "timer": ac.cmd_timer, "alarm": ac.cmd_alarm, "remind": ac.cmd_remind,
+            "_fire": ac.cmd_fire, "note": ac.cmd_note, "todo": ac.cmd_todo,
+            "repo": ac.cmd_repo, "weather": ac.cmd_weather, "calc": ac.cmd_calc,
+            "convert": ac.cmd_convert, "fx": ac.cmd_fx, "sys": ac.cmd_sys,
+        }
+        dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

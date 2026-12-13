@@ -208,6 +208,39 @@ PYEOF
     find "$HOME/.config/hypr/scripts" "$HOME/.config/quickshell/macos" \
         -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod +x {} + 2>/dev/null || true
 
+    # Desplegar Antigravity Orb (~/antigravity-orb) + expandir __USER_HOME__
+    if [ -d "$REPO_DIR/antigravity-orb" ]; then
+        if [ -e "$HOME/antigravity-orb" ]; then
+            mkdir -p "$BACKUP_DIR"
+            cp -a "$HOME/antigravity-orb" "$BACKUP_DIR/antigravity-orb"
+        fi
+        rm -rf "$HOME/antigravity-orb"
+        cp -a "$REPO_DIR/antigravity-orb" "$HOME/antigravity-orb"
+        python3 - "$HOME/antigravity-orb" "$HOME" << 'PYEOF'
+import os, sys
+base, home = sys.argv[1], sys.argv[2]
+for dirpath, _, files in os.walk(base):
+    for fn in files:
+        p = os.path.join(dirpath, fn)
+        if os.path.islink(p):
+            continue
+        if not fn.endswith((".qml", ".sh", ".py", ".md", ".service", ".json")) and fn not in ("orbctl", "orb-agent"):
+            continue
+        try:
+            txt = open(p, "r", encoding="utf-8").read()
+            if "__USER_HOME__" in txt:
+                open(p, "w", encoding="utf-8").write(txt.replace("__USER_HOME__", home))
+        except Exception:
+            pass
+PYEOF
+        chmod +x "$HOME/antigravity-orb/orbd.py" "$HOME/antigravity-orb/orbctl" \
+            "$HOME/antigravity-orb/run.sh" "$HOME/antigravity-orb/toggle.sh" \
+            "$HOME/antigravity-orb/tools/orb-agent" "$HOME/antigravity-orb/tools/power.sh" 2>/dev/null || true
+        mkdir -p "$HOME/.config/systemd/user"
+        cp -a "$HOME/antigravity-orb/antigravity-orb.service" "$HOME/.config/systemd/user/antigravity-orb.service"
+        info "Antigravity Orb desplegado en $HOME/antigravity-orb (atajo Super + V)"
+    fi
+
     # Tema Obsidian Glass de Telegram + Wallpaper por defecto
     [ -f "$REPO_DIR/themes/telegram/Obsidian-Glass.tdesktop-theme" ] && \
         cp -a "$REPO_DIR/themes/telegram/Obsidian-Glass.tdesktop-theme" "$HOME/.local/share/TelegramDesktop/"
