@@ -19,7 +19,7 @@ Entorno completo, ligero y optimizado para **Arch Linux** (probado en ASUS TUF G
 - **Hyprland (Lua config):** Dock Liquid Glass (`hyprliquid`) con autohide y `exclusiveZone` exacto, blur nativo *frosted glass*, y soporte de iGPU Intel (`AQ_DRM_DEVICES` resuelto al nodo real `/dev/dri/cardN` para compatibilidad con Aquamarine).
 - **Quickshell macOS Minimal (`macos` + `eqsh`):**
   - **Dynamic Island (full vibecodeada, estilo Nusa):** reproductor MPRIS con lista desplegable de fuentes (control individual y filtro automático de clips de `x.com`), letras sincronizadas (`LRCLIB` con caché por álbum y duración), autofocus al clic en canción/notificaciones (GUI y CLI), Shelf con drag-out nativo de Wayland, respuesta en línea, modo **AI Live Voice** conectado a `antigravity-orb`, animaciones nativas Bluetooth y píldora en vivo de grabación de pantalla con botón directo a `mpv`.
-  - **Antigravity Orb (`Super + V`):** asistente de voz en vivo sobre el CLI oficial (`agy`) con orbe flotante en Quickshell, puente Unix socket con la Dynamic Island (`AiCardWindow.qml`), herramientas de agente (`tools/orb-agent`, `assistant_cmds.py`, `power.sh`) y servicio systemd opcional.
+  - **Antigravity Orb (`Super + V`):** orbe flotante y modo de voz en vivo en Quickshell integrado con la Dynamic Island (`AiCardWindow.qml`), control rápido de escritorio y servicio systemd opcional.
   - **Apple Music Lyrics Lock Screen:** carátulas HD `1200×1200`, letras sincronizadas centradas y reloj **MacGlassClock** (Liquid Glass).
   - **Visual Intelligence (`Super + G`):** recorte en pantalla estilo macOS con búsqueda por imagen (Google Lens con autofocus) y consulta directa.
   - **Spotlight (`Super`):** lanzador principal estilo macOS.

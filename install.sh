@@ -244,7 +244,6 @@ PYEOF
             "$HOME/antigravity-orb/run.sh" "$HOME/antigravity-orb/toggle.sh" \
             "$HOME/antigravity-orb/tools/orb-agent" "$HOME/antigravity-orb/tools/power.sh" 2>/dev/null || true
         ln -sfn "$HOME/antigravity-orb/orbctl" "$HOME/.local/bin/orbctl"
-        ln -sfn "$HOME/antigravity-orb/tools/orb-agent" "$HOME/.local/bin/orb-agent"
         mkdir -p "$HOME/.config/systemd/user"
         cp -a "$HOME/antigravity-orb/antigravity-orb.service" "$HOME/.config/systemd/user/antigravity-orb.service"
         # Asegurar ~/.local/bin en PATH para bash y fish
@@ -254,7 +253,7 @@ PYEOF
         if [ -f "$HOME/.config/fish/config.fish" ] && ! grep -q '\.local/bin' "$HOME/.config/fish/config.fish" 2>/dev/null; then
             echo 'fish_add_path -g "$HOME/.local/bin"' >> "$HOME/.config/fish/config.fish"
         fi
-        info "Antigravity Orb desplegado en $HOME/antigravity-orb (atajo Super + V, CLI: orbctl / orb-agent)"
+        info "Antigravity Orb desplegado en $HOME/antigravity-orb (atajo Super + V)"
     fi
 
     # Tema Obsidian Glass de Telegram + Wallpaper por defecto
@@ -316,7 +315,7 @@ configure_system() {
 verify_install() {
     log "Verificación post-instalación:"
     local bin
-    for bin in hyprland quickshell pipewire playerctl mpv kitty rtk; do
+    for bin in hyprland quickshell pipewire playerctl mpv kitty; do
         if command -v "$bin" >/dev/null 2>&1 || [ -x "$HOME/.local/bin/$bin" ]; then
             info "✓ $bin"
         else
@@ -328,12 +327,6 @@ verify_install() {
         info "✓ Antigravity Orb lista en $HOME/antigravity-orb (Super + V)"
     else
         warn "Antigravity Orb aún no desplegada (modo --dry-run o faltan archivos)"
-    fi
-
-    if command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ]; then
-        info "✓ Antigravity CLI (agy) detectado"
-    else
-        warn "Falta Antigravity CLI (agy) en ~/.local/bin/agy — instálalo desde https://antigravity.google/docs/cli/reference.md y ejecuta 'agy' una vez para iniciar sesión antes de usar Super + V."
     fi
 }
 
